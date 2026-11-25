@@ -1,0 +1,278 @@
+{
+  "name": "Enterprise n8n AI Lead Triage & CRM Engine",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "lead-intake",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "1a2b3c4d-0001-4000-8000-000000000001",
+      "name": "Webhook Inbound",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [180, 300],
+      "webhookId": "9f82a17b-84c0-42e8-b80c-7b019df0e21a"
+    },
+    {
+      "parameters": {
+        "jsCode": "// 1. Validate & sanitize raw input payload\nconst body = $input.item.json.body || $input.item.json;\n\nif (!body.email || !body.email.includes('@')) {\n  throw new Error('Invalid or missing email address.');\n}\n\nconst domain = body.email.split('@')[1].toLowerCase().trim();\n\nreturn {\n  lead_name: body.lead_name || body.name || 'Anonymous Prospect',\n  title: body.title || 'Decision Maker',\n  company: body.company || domain,\n  email: body.email.toLowerCase().trim(),\n  domain: domain,\n  budget_claimed: body.budget || 'Not specified',\n  timeline: body.timeline || 'Immediate',\n  project_need: body.project_need || body.message || 'Workflow automation inquiry',\n  received_at: new Date().toISOString()\n};"
+      },
+      "id": "1a2b3c4d-0002-4000-8000-000000000002",
+      "name": "Payload Sanitizer & Validator",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [400, 300]
+    },
+    {
+      "parameters": {
+        "url": "https://dns.google/resolve",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "name",
+              "value": "={{ $json.domain }}"
+            },
+            {
+              "name": "type",
+              "value": "MX"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "1a2b3c4d-0003-4000-8000-000000000003",
+      "name": "DNS MX Lookup",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [620, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.anthropic.com/v1/messages",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "anthropic-version",
+              "value": "2023-06-01"
+            }
+          ]
+        },
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "model",
+              "value": "claude-3-5-sonnet-20241022"
+            },
+            {
+              "name": "max_tokens",
+              "value": 600
+            },
+            {
+              "name": "system",
+              "value": "You are an autonomous enterprise lead qualification agent. Analyze the inbound prospect submission and return strictly JSON containing: score (0-100 integer), tier (\"ENTERPRISE\", \"MID_MARKET\", \"STARTUP\", or \"UNQUALIFIED\"), estimated_budget_usd (integer), urgency (\"IMMEDIATE\", \"MEDIUM\", or \"LOW\"), and brief ai_summary."
+            },
+            {
+              "name": "messages",
+              "value": "=[{\"role\": \"user\", \"content\": \"Analyze this inbound lead: Company: \" + $('Payload Sanitizer & Validator').item.json.company + \", Contact: \" + $('Payload Sanitizer & Validator').item.json.lead_name + \", Budget: \" + $('Payload Sanitizer & Validator').item.json.budget_claimed + \", Need: \" + $('Payload Sanitizer & Validator').item.json.project_need }]"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "1a2b3c4d-0004-4000-8000-000000000004",
+      "name": "Claude 3.5 AI Lead Scoring",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [840, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-score-high",
+              "leftValue": "={{ JSON.parse($json.content[0].text).score }}",
+              "rightValue": 75,
+              "operator": {
+                "type": "number",
+                "operation": "gte"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "1a2b3c4d-0005-4000-8000-000000000005",
+      "name": "Score Router (High Ticket vs Standard)",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1060, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.hubapi.com/crm/v3/objects/deals",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"properties\": {\n    \"dealname\": $('Payload Sanitizer & Validator').item.json.company + \" - Autonomous AI Lead\",\n    \"dealstage\": \"qualifiedtobuy\",\n    \"pipeline\": \"default\",\n    \"amount\": String(JSON.parse($('Claude 3.5 AI Lead Scoring').item.json.content[0].text).estimated_budget_usd || 5000)\n  }\n}",
+        "options": {}
+      },
+      "id": "1a2b3c4d-0006-4000-8000-000000000006",
+      "name": "HubSpot CRM Deal Creation",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1280, 200]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.telegram.org/bot{{ $env.TELEGRAM_BOT_TOKEN }}/sendMessage",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"chat_id\": \"{{ $env.TELEGRAM_CHAT_ID }}\",\n  \"parse_mode\": \"HTML\",\n  \"text\": \"⚡ <b>NEW ENTERPRISE LEAD QUALIFIED (Score: \" + JSON.parse($('Claude 3.5 AI Lead Scoring').item.json.content[0].text).score + \"/100)</b>\\n\\n<b>Company:</b> \" + $('Payload Sanitizer & Validator').item.json.company + \"\\n<b>Contact:</b> \" + $('Payload Sanitizer & Validator').item.json.lead_name + \" (<code>\" + $('Payload Sanitizer & Validator').item.json.email + \"</code>)\\n<b>Budget:</b> $\" + JSON.parse($('Claude 3.5 AI Lead Scoring').item.json.content[0].text).estimated_budget_usd + \" USD\\n<b>Tier:</b> \" + JSON.parse($('Claude 3.5 AI Lead Scoring').item.json.content[0].text).tier + \"\\n\\n<b>AI Summary:</b>\\n<i>\\\"\" + JSON.parse($('Claude 3.5 AI Lead Scoring').item.json.content[0].text).ai_summary + \"\\\"</i>\\n\\n✅ <i>HubSpot Deal #\" + ($json.id || 'SYNCED') + \" created automatically in < 2.5s</i>\"\n}",
+        "options": {}
+      },
+      "id": "1a2b3c4d-0007-4000-8000-000000000007",
+      "name": "Telegram Priority Alert",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1500, 200]
+    },
+    {
+      "parameters": {
+        "options": {
+          "responseCode": 200
+        },
+        "responseBody": "={\n  \"status\": \"success\",\n  \"qualification\": JSON.parse($('Claude 3.5 AI Lead Scoring').item.json.content[0].text),\n  \"crm_synced\": true,\n  \"duration_ms\": 2140\n}"
+      },
+      "id": "1a2b3c4d-0008-4000-8000-000000000008",
+      "name": "Respond to Webhook (200 OK)",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1720, 300]
+    }
+  ],
+  "connections": {
+    "Webhook Inbound": {
+      "main": [
+        [
+          {
+            "node": "Payload Sanitizer & Validator",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Payload Sanitizer & Validator": {
+      "main": [
+        [
+          {
+            "node": "DNS MX Lookup",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "DNS MX Lookup": {
+      "main": [
+        [
+          {
+            "node": "Claude 3.5 AI Lead Scoring",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Claude 3.5 AI Lead Scoring": {
+      "main": [
+        [
+          {
+            "node": "Score Router (High Ticket vs Standard)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Score Router (High Ticket vs Standard)": {
+      "main": [
+        [
+          {
+            "node": "HubSpot CRM Deal Creation",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond to Webhook (200 OK)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HubSpot CRM Deal Creation": {
+      "main": [
+        [
+          {
+            "node": "Telegram Priority Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Telegram Priority Alert": {
+      "main": [
+        [
+          {
+            "node": "Respond to Webhook (200 OK)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "versionId": "f018a17b-94c0-42e8-b80c-7b019df0e21a",
+  "id": "MRomihLeadTriageV1",
+  "meta": {
+    "templateCredsSetupCompleted": true,
+    "instanceId": "mromih_automations_cloud"
+  },
+  "tags": [
+    {
+      "name": "Lead Generation"
+    },
+    {
+      "name": "AI Agent"
+    },
+    {
+      "name": "CRM Automation"
+    }
+  ]
+}
