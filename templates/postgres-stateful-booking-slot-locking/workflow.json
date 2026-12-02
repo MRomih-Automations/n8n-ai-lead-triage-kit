@@ -1,0 +1,345 @@
+{
+  "name": "Postgres Stateful Booking & Slot-Locking Blueprint",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "booking-intake",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "pgbook-0001-4000-8000-000000000001",
+      "name": "Webhook / Bot Booking Intake",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [160, 320],
+      "webhookId": "a91d72e4-58c1-44b0-9f12-77014289ab01"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Normalize payload, derive deterministic idempotency key, and preserve user context\nconst raw = $input.item.json.body || $input.item.json;\nif (!raw.chat_id || !raw.email || !raw.slot_start || !raw.slot_end) {\n  throw new Error('Missing required fields: chat_id, email, slot_start, or slot_end');\n}\nconst email = String(raw.email).trim().toLowerCase();\nconst resourceId = String(raw.resource_id || 'default_calendar').trim();\nconst slotStart = new Date(raw.slot_start).toISOString();\nconst slotEnd = new Date(raw.slot_end).toISOString();\nconst idempotencyKey = raw.idempotency_key || `${raw.chat_id}:${resourceId}:${slotStart}`;\n\nreturn {\n  chat_id: String(raw.chat_id),\n  resource_id: resourceId,\n  contact_email: email,\n  contact_name: String(raw.name || 'Guest').trim(),\n  slot_start: slotStart,\n  slot_end: slotEnd,\n  idempotency_key: idempotencyKey,\n  draft_payload: JSON.stringify({\n    email,\n    name: String(raw.name || 'Guest').trim(),\n    last_requested_slot: slotStart\n  })\n};"
+      },
+      "id": "pgbook-0002-4000-8000-000000000002",
+      "name": "Normalize & Build Idempotency Key",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [380, 320]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO chat_booking_sessions (chat_id, current_step, resource_id, draft_payload, updated_at)\nVALUES ($1, 'attempting_lock', $2, $3::jsonb, NOW())\nON CONFLICT (chat_id) DO UPDATE SET\n  current_step = 'attempting_lock',\n  resource_id = EXCLUDED.resource_id,\n  draft_payload = chat_booking_sessions.draft_payload || EXCLUDED.draft_payload,\n  updated_at = NOW();",
+        "options": {
+          "queryReplacement": "={{ [$json.chat_id, $json.resource_id, $json.draft_payload] }}"
+        }
+      },
+      "id": "pgbook-0003-4000-8000-000000000003",
+      "name": "Postgres: Persist Chat Session State",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [600, 320],
+      "credentials": {
+        "postgres": {
+          "id": "CONFIGURE_POSTGRES_CREDENTIAL",
+          "name": "Postgres Production DB"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO booking_slots (resource_id, slot_start, slot_end, status, chat_id, contact_email, contact_name, idempotency_key)\nVALUES ($1, $2::timestamptz, $3::timestamptz, 'confirmed', $4, $5, $6, $7)\nON CONFLICT (idempotency_key) DO NOTHING\nRETURNING id, status, slot_start, slot_end;",
+        "options": {
+          "queryReplacement": "={{ [$('Normalize & Build Idempotency Key').item.json.resource_id, $('Normalize & Build Idempotency Key').item.json.slot_start, $('Normalize & Build Idempotency Key').item.json.slot_end, $('Normalize & Build Idempotency Key').item.json.chat_id, $('Normalize & Build Idempotency Key').item.json.contact_email, $('Normalize & Build Idempotency Key').item.json.contact_name, $('Normalize & Build Idempotency Key').item.json.idempotency_key] }}"
+        }
+      },
+      "id": "pgbook-0004-4000-8000-000000000004",
+      "name": "Postgres: Atomic Slot Lock (Exclusion Constraint)",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [840, 320],
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "postgres": {
+          "id": "CONFIGURE_POSTGRES_CREDENTIAL",
+          "name": "Postgres Production DB"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": false,
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "id": "cond-23p01",
+              "leftValue": "={{ $json.error?.code || $json.error?.message || '' }}",
+              "rightValue": "23P01|no_overlapping_active_bookings|exclusion",
+              "operator": {
+                "type": "string",
+                "operation": "regex"
+              }
+            }
+          ]
+        }
+      },
+      "id": "pgbook-0005-4000-8000-000000000005",
+      "name": "IF Exclusion Conflict (23P01)",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.1,
+      "position": [1080, 440]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE chat_booking_sessions SET current_step = 'awaiting_alternative_slot', last_conflict_at = NOW(), updated_at = NOW() WHERE chat_id = $1;\nSELECT candidate_start, (candidate_start + INTERVAL '30 minutes') AS candidate_end\nFROM generate_series(\n  date_trunc('hour', NOW()) + INTERVAL '1 hour',\n  NOW() + INTERVAL '24 hours',\n  INTERVAL '30 minutes'\n) AS candidate_start\nWHERE NOT EXISTS (\n  SELECT 1 FROM booking_slots b\n  WHERE b.resource_id = $2\n    AND b.status <> 'cancelled'\n    AND b.slot_range && tstzrange(candidate_start, candidate_start + INTERVAL '30 minutes', '[)')\n)\nORDER BY candidate_start ASC\nLIMIT 4;",
+        "options": {
+          "queryReplacement": "={{ [$('Normalize & Build Idempotency Key').item.json.chat_id, $('Normalize & Build Idempotency Key').item.json.resource_id] }}"
+        }
+      },
+      "id": "pgbook-0006-4000-8000-000000000006",
+      "name": "Postgres: Keep State & Query Alternative Slots",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1320, 380],
+      "credentials": {
+        "postgres": {
+          "id": "CONFIGURE_POSTGRES_CREDENTIAL",
+          "name": "Postgres Production DB"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ status: 'conflict_retry_prompt', chat_id: $('Normalize & Build Idempotency Key').item.json.chat_id, preserved_step: 'awaiting_alternative_slot', message: 'Selected slot was just booked. Choose one of these open alternatives without restarting:', alternative_slots: $items().map(i => i.json) }) }}",
+        "options": {
+          "responseCode": 409
+        }
+      },
+      "id": "pgbook-0007-4000-8000-000000000007",
+      "name": "Respond 409 With Open Alternatives",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1560, 380]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.hubapi.com/crm/v3/objects/contacts/batch/upsert",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ inputs: [{ idProperty: 'email', id: $('Normalize & Build Idempotency Key').item.json.contact_email, properties: { email: $('Normalize & Build Idempotency Key').item.json.contact_email, firstname: $('Normalize & Build Idempotency Key').item.json.contact_name, last_booking_slot: $('Normalize & Build Idempotency Key').item.json.slot_start } }] }) }}",
+        "options": {}
+      },
+      "id": "pgbook-0008-4000-8000-000000000008",
+      "name": "CRM Idempotent Email Upsert",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1080, 180],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "CONFIGURE_CRM_BEARER_CREDENTIAL",
+          "name": "HubSpot Private App Token"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO crm_contact_sync_log (contact_email, last_booking_key, last_synced_at)\nVALUES ($1, $2, NOW())\nON CONFLICT (contact_email) DO UPDATE SET\n  last_booking_key = EXCLUDED.last_booking_key,\n  last_synced_at = NOW();\nUPDATE chat_booking_sessions SET current_step = 'confirmed', updated_at = NOW() WHERE chat_id = $3;",
+        "options": {
+          "queryReplacement": "={{ [$('Normalize & Build Idempotency Key').item.json.contact_email, $('Normalize & Build Idempotency Key').item.json.idempotency_key, $('Normalize & Build Idempotency Key').item.json.chat_id] }}"
+        }
+      },
+      "id": "pgbook-0009-4000-8000-000000000009",
+      "name": "Postgres: Record CRM Sync & Confirm State",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1320, 180],
+      "credentials": {
+        "postgres": {
+          "id": "CONFIGURE_POSTGRES_CREDENTIAL",
+          "name": "Postgres Production DB"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ status: 'confirmed', booking_id: $('Postgres: Atomic Slot Lock (Exclusion Constraint)').item.json.id || 'idempotent_existing', slot_start: $('Normalize & Build Idempotency Key').item.json.slot_start, contact_email: $('Normalize & Build Idempotency Key').item.json.contact_email }) }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "pgbook-0010-4000-8000-000000000010",
+      "name": "Respond 200 Confirmed",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1560, 180]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO booking_dead_letters (workflow_name, chat_id, error_code, error_message, raw_payload)\nVALUES ('Postgres Stateful Booking', $1, $2, $3, $4::jsonb);",
+        "options": {
+          "queryReplacement": "={{ [$('Normalize & Build Idempotency Key').item.json.chat_id || 'unknown', String($json.error?.code || 'ERR_UNKNOWN'), String($json.error?.message || 'Non-conflict failure'), JSON.stringify($json)] }}"
+        }
+      },
+      "id": "pgbook-0011-4000-8000-000000000011",
+      "name": "Postgres: Write Dead-Letter Record",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [1320, 560],
+      "credentials": {
+        "postgres": {
+          "id": "CONFIGURE_POSTGRES_CREDENTIAL",
+          "name": "Postgres Production DB"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://api.telegram.org/bot{{ $env.TELEGRAM_BOT_TOKEN }}/sendMessage",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ chat_id: $env.TELEGRAM_CHAT_ID, text: '🚨 Booking Dead-Letter Failure for chat_id=' + ($('Normalize & Build Idempotency Key').item.json.chat_id || 'unknown') + ': ' + ($json.error?.message || 'Unexpected error') }) }}",
+        "options": {}
+      },
+      "id": "pgbook-0012-4000-8000-000000000012",
+      "name": "Telegram: Dead-Letter Ops Alert",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1560, 560]
+    }
+  ],
+  "connections": {
+    "Webhook / Bot Booking Intake": {
+      "main": [
+        [
+          {
+            "node": "Normalize & Build Idempotency Key",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize & Build Idempotency Key": {
+      "main": [
+        [
+          {
+            "node": "Postgres: Persist Chat Session State",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Postgres: Persist Chat Session State": {
+      "main": [
+        [
+          {
+            "node": "Postgres: Atomic Slot Lock (Exclusion Constraint)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Postgres: Atomic Slot Lock (Exclusion Constraint)": {
+      "main": [
+        [
+          {
+            "node": "CRM Idempotent Email Upsert",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "IF Exclusion Conflict (23P01)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF Exclusion Conflict (23P01)": {
+      "main": [
+        [
+          {
+            "node": "Postgres: Keep State & Query Alternative Slots",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Postgres: Write Dead-Letter Record",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Postgres: Keep State & Query Alternative Slots": {
+      "main": [
+        [
+          {
+            "node": "Respond 409 With Open Alternatives",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "CRM Idempotent Email Upsert": {
+      "main": [
+        [
+          {
+            "node": "Postgres: Record CRM Sync & Confirm State",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Postgres: Record CRM Sync & Confirm State": {
+      "main": [
+        [
+          {
+            "node": "Respond 200 Confirmed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Postgres: Write Dead-Letter Record": {
+      "main": [
+        [
+          {
+            "node": "Telegram: Dead-Letter Ops Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "versionId": "b6d9e201-5f4a-4c3b-8a11-202612020005",
+  "meta": {
+    "templateCredsSetupCompleted": false
+  }
+}

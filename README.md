@@ -82,6 +82,9 @@ Conditional Logic Router
 2. Click **Add Workflow** > **Import from File...**
 3. Select [`workflows/n8n_ai_lead_triage.json`](workflows/n8n_ai_lead_triage.json).
 
+### Additional Production Blueprints
+- **[Postgres Stateful Booking & Slot-Locking Blueprint](templates/postgres-stateful-booking-slot-locking/README.md)** — `tstzrange` + `btree_gist` exclusion constraints (`WHERE status <> 'cancelled'`), conflict-safe multi-step chat state recovery (`23P01`), idempotent CRM email upserts, and dead-letter alerting ([`workflow.json`](templates/postgres-stateful-booking-slot-locking/workflow.json), [`schema.sql`](templates/postgres-stateful-booking-slot-locking/schema.sql)).
+
 ### 2. Configure Credentials
 Add your API credentials in n8n's **Credentials** manager:
 - **Anthropic API Key**: `Header Auth` (`x-api-key: your_key`)
