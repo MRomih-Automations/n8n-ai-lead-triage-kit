@@ -1,0 +1,154 @@
+{
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "webhook-gateway",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "name": "Webhook Ingest",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 1.1,
+      "position": [
+        240,
+        300
+      ],
+      "webhookId": "stripe-gumroad-gateway"
+    },
+    {
+      "parameters": {
+        "jsCode": "const crypto = require('crypto');\n\nconst rawBody = $input.item.binary?.data ? Buffer.from($input.item.binary.data, 'base64').toString('utf8') : JSON.stringify($input.item.json.body || {});\nconst headers = $input.item.json.headers || {};\n\nconst stripeSignature = headers['stripe-signature'] || '';\nconst gumroadSignature = headers['x-gumroad-signature'] || '';\n\nconst stripeSecret = $env.STRIPE_WEBHOOK_SECRET;\nconst gumroadSecret = $env.GUMROAD_WEBHOOK_SECRET;\n\nif (!stripeSecret || !gumroadSecret) {\n  throw new Error('Critical Configuration Error: Webhook secrets are not set in environment variables.');\n}\n\nlet isValid = false;\nlet eventId = '';\nlet eventType = '';\nlet provider = '';\n\ntry {\n  if (stripeSignature) {\n    provider = 'stripe';\n    const timestampMatch = stripeSignature.match(/t=([^,]+)/);\n    const v1Match = stripeSignature.match(/v1=([^,]+)/);\n    \n    if (!timestampMatch || !v1Match) {\n      throw new Error('Invalid Stripe signature format.');\n    }\n    \n    const timestamp = timestampMatch[1];\n    const receivedSig = v1Match[1];\n    const signedPayload = `${timestamp}.${rawBody}`;\n    \n    const computedSig = crypto\n      .createHmac('sha256', stripeSecret)\n      .update(signedPayload, 'utf8')\n      .digest('hex');\n      \n    const providedBuffer = Buffer.from(receivedSig, 'hex');\n    const computedBuffer = Buffer.from(computedSig, 'hex');\n    \n    if (providedBuffer.length === computedBuffer.length) {\n      isValid = crypto.timingSafeEqual(providedBuffer, computedBuffer);\n    }\n    \n    const parsedBody = JSON.parse(rawBody);\n    eventId = parsedBody.id;\n    eventType = parsedBody.type;\n    \n  } else if (gumroadSignature) {\n    provider = 'gumroad';\n    const computedSig = crypto\n      .createHmac('sha256', gumroadSecret)\n      .update(rawBody, 'utf8')\n      .digest('hex');\n      \n    const providedBuffer = Buffer.from(gumroadSignature, 'hex');\n    const computedBuffer = Buffer.from(computedSig, 'hex');\n    \n    if (providedBuffer.length === computedBuffer.length) {\n      isValid = crypto.timingSafeEqual(providedBuffer, computedBuffer);\n    }\n    \n    const parsedBody = JSON.parse(rawBody);\n    eventId = parsedBody.sale_id || parsedBody.id;\n    eventType = parsedBody.resource_name || 'sale';\n  } else {\n    throw new Error('No supported webhook signature found in headers.');\n  }\n} catch (error) {\n  return [{ json: { error: error.message, valid: false } }];\n}\n\nif (!isValid) {\n  return [{ json: { error: 'HMAC Signature verification failed.', valid: false } }];\n}\n\nreturn [{\n  json: {\n    valid: true,\n    provider,\n    event_id: eventId,\n    event_type: eventType,\n    payload: JSON.parse(rawBody)\n  }\n}];"
+      },
+      "name": "HMAC & Parse Gate",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        460,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO webhook_events (event_id, provider, event_type, payload)\nVALUES ($1, $2, $3, $4)\nON CONFLICT (event_id) DO NOTHING\nRETURNING event_id, created_at;",
+        "additionalFields": {
+          "parameters": "={{ [$json.event_id, $json.provider, $json.event_type, JSON.stringify($json.payload)] }}"
+        }
+      },
+      "name": "PostgreSQL Idempotency Check",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.4,
+      "position": [
+        680,
+        300
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "postgres_credential_id",
+          "name": "PostgreSQL Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $json.event_id ? true : false }}",
+              "value2": true
+            }
+          ]
+        }
+      },
+      "name": "Is New Event?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [
+        900,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { \"status\": \"success\", \"message\": \"Webhook processed successfully.\" } }}",
+        "options": {}
+      },
+      "name": "Respond Processed",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [
+        1120,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { \"status\": \"duplicate\", \"message\": \"Event already processed.\" } }}",
+        "options": {}
+      },
+      "name": "Respond Duplicate",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [
+        1120,
+        400
+      ]
+    }
+  ],
+  "connections": {
+    "Webhook Ingest": {
+      "main": [
+        [
+          {
+            "node": "HMAC & Parse Gate",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HMAC & Parse Gate": {
+      "main": [
+        [
+          {
+            "node": "PostgreSQL Idempotency Check",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "PostgreSQL Idempotency Check": {
+      "main": [
+        [
+          {
+            "node": "Is New Event?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is New Event?": {
+      "main": [
+        [
+          {
+            "node": "Respond Processed",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond Duplicate",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  }
+}
